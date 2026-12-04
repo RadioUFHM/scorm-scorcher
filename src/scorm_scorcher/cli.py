@@ -2,12 +2,23 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 from pathlib import Path
 
 import click
 
-from .builder import QUIZ_HTML_NAME, QUIZ_JSON_NAME, generate_manifest, generate_player_html, generate_quiz_html
+from .builder import (
+    LOGO_SUFFIXES,
+    QUIZ_JSON_NAME,
+    certificate_files,
+    find_brand_logo,
+    generate_manifest,
+    generate_player_html,
+    manifest_extra_files,
+    package_basename,
+    update_certificate_settings,
+)
 from .quiz_generation import generate_quiz_from_transcript, save_quiz_to_json, save_quiz_to_xlsx
 from .scorm_packager import create_scorm_package
 from .transcript import (
@@ -18,7 +29,7 @@ from .transcript import (
     save_sections,
 )
 from .transcription import transcribe_to_srt
-from .video_processing import process_video
+from .video_processing import embedded_video_name, process_video
 
 
 def _resolve_video_mode(video: str, video_mode: str | None, allow_youtube: bool) -> str:
@@ -49,6 +60,50 @@ def _resolve_video_mode(video: str, video_mode: str | None, allow_youtube: bool)
     return "url" if is_url else "embed"
 
 
+def _embedded_files(video: str, resolved_mode: str, out_dir: Path) -> list[str]:
+    """Package files beyond the standard ones: the video itself in embed mode,
+    and the certificate logo if one is set."""
+    video_files = [embedded_video_name(video)] if resolved_mode == "embed" else []
+    return video_files + certificate_files(out_dir)
+
+
+def _certificate_options(func):
+    """--logo / --signer-name / --signer-title, saved to certificate.json."""
+    func = click.option(
+        "--signer-title", default=None,
+        help="Signer's title, shown under the signature line. Saved for later builds.",
+    )(func)
+    func = click.option(
+        "--signer-name", default=None,
+        help="Name typed on the certificate's signature line (\"\" removes it). "
+             "Saved for later builds.",
+    )(func)
+    func = click.option(
+        "--logo", default=None,
+        help="Logo image (.png, .jpg, .svg…) for the top of the certificate "
+             "(\"\" removes it). Copied into the package and saved for later builds.",
+    )(func)
+    return func
+
+
+BRAND_DIR = Path("brand")  # in the folder the command is run from
+
+
+def _apply_certificate_settings(out_dir: Path, logo, signer_name, signer_title) -> None:
+    """Save the certificate options, using the brand-folder logo as the default."""
+    brand_logo = find_brand_logo(BRAND_DIR)
+    settings = update_certificate_settings(out_dir, logo, signer_name, signer_title, brand_logo=brand_logo)
+    if logo is None and settings["use_brand_logo"]:
+        if brand_logo is not None:
+            click.echo(f"Certificate logo: {brand_logo} (brand folder default)")
+        elif BRAND_DIR.is_dir() and any(f.suffix.lower() in LOGO_SUFFIXES for f in BRAND_DIR.iterdir()):
+            click.echo(
+                f"Note: no default logo used: put exactly one image in {BRAND_DIR}/ "
+                "(it has more than one), or pass --logo.",
+                err=True,
+            )
+
+
 def _resolve_video_expiry(resolved_mode: str, video_expiry: str | None) -> str | None:
     """A technical kill switch only makes sense for a referenced signed URL
     (video_mode='url') — an embedded MP4 has no way to expire itself. Warn
@@ -63,24 +118,43 @@ def _resolve_video_expiry(resolved_mode: str, video_expiry: str | None) -> str |
     return video_expiry
 
 
-def _package_scorm_versions(title: str, out_dir: Path, scorm: str) -> list[Path]:
+def _package_scorm_versions(
+    title: str, out_dir: Path, scorm: str, extra_files: list[str] | None = None,
+) -> list[Path]:
     """Regenerate imsmanifest.xml for each requested SCORM version and zip
-    immediately after each regeneration. Cheap because index.html/quiz.html/
+    immediately after each regeneration. Cheap because index.html and its
     assets are built once and reused unchanged across every version — only
     the manifest differs."""
     versions = ["1.2", "2004"] if scorm == "both" else [scorm]
-    quiz_exists = (out_dir / QUIZ_HTML_NAME).exists()
+    quiz_exists = (out_dir / QUIZ_JSON_NAME).exists()
+    if extra_files is None:  # 'package' alone: keep what 'build' listed, e.g. the video
+        extra_files = manifest_extra_files(out_dir)
     multi = len(versions) > 1
 
     zip_paths = []
     for version in versions:
-        generate_manifest(title, out_dir, include_quiz=quiz_exists, scorm_version=version)
+        generate_manifest(
+            title, out_dir, include_quiz=quiz_exists, scorm_version=version, extra_files=extra_files,
+        )
         suffix = "" if not multi else ("_12" if version == "1.2" else "_2004")
-        zip_name = title.replace(" ", "_") + f"_SCORM{suffix}.zip"
+        zip_name = package_basename(title) + f"_SCORM{suffix}.zip"
         zip_path = out_dir / zip_name
         create_scorm_package(str(out_dir), str(zip_path))
         zip_paths.append(zip_path)
     return zip_paths
+
+
+def _echo_quiz_source() -> None:
+    """Say which quiz generator will run, so a missing key isn't silent."""
+    if os.getenv("ANTHROPIC_API_KEY"):
+        click.echo("      Using Claude (ANTHROPIC_API_KEY found).")
+    elif os.getenv("OPENAI_API_KEY"):
+        click.echo("      Using OpenAI (OPENAI_API_KEY found).")
+    else:
+        click.echo(
+            "      No API key found: using the built-in fill-in-the-blank quiz. "
+            "Set ANTHROPIC_API_KEY for AI-written questions."
+        )
 
 
 @click.group()
@@ -150,8 +224,9 @@ def prepare(video: str, output: str, subtitles: str | None, interval: int, no_se
 def quiz(input_dir: str, num_questions: int, xlsx: bool) -> None:
     """Generate quiz.json from the markdown transcript.
 
-    Uses OpenAI GPT-4o-mini when OPENAI_API_KEY is set; otherwise uses a
-    built-in word-blanking fallback that requires no API key.
+    Uses Claude when ANTHROPIC_API_KEY is set, else OpenAI GPT-4o-mini when
+    OPENAI_API_KEY is set; otherwise uses a built-in word-blanking fallback
+    that requires no API key.
     """
     try:
         out_dir = Path(input_dir)
@@ -159,6 +234,7 @@ def quiz(input_dir: str, num_questions: int, xlsx: bool) -> None:
         if not md_files:
             raise FileNotFoundError("No markdown transcript found. Run 'prepare' first.")
 
+        _echo_quiz_source()
         questions = generate_quiz_from_transcript(str(md_files[0]), num_questions)
         quiz_path = out_dir / QUIZ_JSON_NAME
         save_quiz_to_json(questions, str(quiz_path))
@@ -208,6 +284,7 @@ def quiz(input_dir: str, num_questions: int, xlsx: bool) -> None:
     help="SCORM manifest version to write. Use 'package --scorm both' to also "
          "produce a second version at packaging time.",
 )
+@_certificate_options
 def build(
     video: str,
     input_dir: str,
@@ -217,6 +294,9 @@ def build(
     video_expiry: str | None,
     license_message: str | None,
     scorm: str,
+    logo: str | None,
+    signer_name: str | None,
+    signer_title: str | None,
 ) -> None:
     """Render the HTML player and SCORM manifest."""
     try:
@@ -225,6 +305,7 @@ def build(
 
         out_dir = Path(input_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
+        _apply_certificate_settings(out_dir, logo, signer_name, signer_title)
 
         srt_files = list(out_dir.glob("*.srt"))
         if not srt_files:
@@ -240,21 +321,20 @@ def build(
 
         quiz_exists = (out_dir / QUIZ_JSON_NAME).exists()
 
-        if quiz_exists:
-            generate_quiz_html(out_dir, title, effective_expiry, license_message)
-            click.echo(f"Quiz page:  {out_dir / QUIZ_HTML_NAME}")
-
         html_path = generate_player_html(
             transcript, sections, title, out_dir, video, resolved_mode,
             effective_expiry, license_message,
         )
-        manifest_path = generate_manifest(title, out_dir, include_quiz=quiz_exists, scorm_version=scorm)
+        manifest_path = generate_manifest(
+            title, out_dir, include_quiz=quiz_exists, scorm_version=scorm,
+            extra_files=_embedded_files(video, resolved_mode, out_dir),
+        )
 
-        click.echo(f"Player:     {html_path}")
+        click.echo(f"Player:     {html_path}" + ("  (with quiz)" if quiz_exists else ""))
         click.echo(f"Manifest:   {manifest_path}")
         click.echo("Build complete. Run 'package' to create the SCORM zip.")
 
-    except (FileNotFoundError, RuntimeError) as exc:
+    except (FileNotFoundError, RuntimeError, ValueError) as exc:
         raise click.ClickException(str(exc))
 
 
@@ -274,7 +354,7 @@ def package_cmd(input_dir: str, title: str, scorm: str) -> None:
         for zip_path in zip_paths:
             click.echo(f"SCORM package: {zip_path}")
 
-    except (FileNotFoundError, NotADirectoryError) as exc:
+    except (FileNotFoundError, NotADirectoryError, ValueError, RuntimeError) as exc:
         raise click.ClickException(str(exc))
 
 
@@ -317,6 +397,7 @@ def package_cmd(input_dir: str, title: str, scorm: str) -> None:
     help="SCORM manifest version(s) to package. 'both' produces a separate zip "
          "for each version.",
 )
+@_certificate_options
 def run_pipeline(
     video: str,
     output: str,
@@ -332,6 +413,9 @@ def run_pipeline(
     video_expiry: str | None,
     license_message: str | None,
     scorm: str,
+    logo: str | None,
+    signer_name: str | None,
+    signer_title: str | None,
 ) -> None:
     """Full pipeline: prepare → quiz → [review] → build → package.
 
@@ -344,6 +428,7 @@ def run_pipeline(
 
         out_dir = Path(output)
         out_dir.mkdir(parents=True, exist_ok=True)
+        _apply_certificate_settings(out_dir, logo, signer_name, signer_title)
 
         # ── 1 / 4  PREPARE ───────────────────────────────────────────────
         click.echo("\n[1/4] Preparing video assets…")
@@ -372,6 +457,7 @@ def run_pipeline(
 
         # ── 2 / 4  QUIZ ──────────────────────────────────────────────────
         click.echo("\n[2/4] Generating quiz questions…")
+        _echo_quiz_source()
         questions = generate_quiz_from_transcript(str(md_path), num_questions)
         quiz_path = out_dir / QUIZ_JSON_NAME
         save_quiz_to_json(questions, str(quiz_path))
@@ -409,11 +495,6 @@ def run_pipeline(
 
         # ── 3 / 4  BUILD ─────────────────────────────────────────────────
         click.echo("\n[3/4] Building SCORM assets…")
-        quiz_exists = quiz_path.exists()
-
-        if quiz_exists:
-            generate_quiz_html(out_dir, title, effective_expiry, license_message)
-
         html_path = generate_player_html(
             transcript, sections, title, out_dir, video, resolved_mode,
             effective_expiry, license_message,
@@ -422,7 +503,9 @@ def run_pipeline(
 
         # ── 4 / 4  PACKAGE ───────────────────────────────────────────────
         click.echo("\n[4/4] Packaging SCORM zip…")
-        zip_paths = _package_scorm_versions(title, out_dir, scorm)
+        zip_paths = _package_scorm_versions(
+            title, out_dir, scorm, extra_files=_embedded_files(video, resolved_mode, out_dir),
+        )
 
         click.echo("\n" + "─" * 60)
         for zip_path in zip_paths:
