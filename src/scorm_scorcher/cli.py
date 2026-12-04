@@ -9,7 +9,9 @@ from pathlib import Path
 import click
 
 from .builder import (
+    BUILD_KIND_TEST,
     LOGO_SUFFIXES,
+    build_kind,
     QUIZ_JSON_NAME,
     certificate_files,
     find_brand_logo,
@@ -19,6 +21,7 @@ from .builder import (
     package_basename,
     update_certificate_settings,
 )
+from .preview import LMS_CHOICES, LMS_PATH, lms_from_manifest, make_server
 from .quiz_generation import generate_quiz_from_transcript, save_quiz_to_json, save_quiz_to_xlsx
 from .scorm_packager import create_scorm_package
 from .transcript import (
@@ -120,11 +123,24 @@ def _resolve_video_expiry(resolved_mode: str, video_expiry: str | None) -> str |
 
 def _package_scorm_versions(
     title: str, out_dir: Path, scorm: str, extra_files: list[str] | None = None,
+    allow_test_build: bool = False,
 ) -> list[Path]:
     """Regenerate imsmanifest.xml for each requested SCORM version and zip
     immediately after each regeneration. Cheap because index.html and its
     assets are built once and reused unchanged across every version — only
-    the manifest differs."""
+    the manifest differs.
+
+    A test build is refused unless allow_test_build is set; then the zip
+    name ends in _TEST and the course title starts with [TEST] so it can't
+    be mistaken for a learner course in an LMS."""
+    is_test = build_kind(out_dir) == BUILD_KIND_TEST
+    if is_test and not allow_test_build:
+        raise click.ClickException(
+            f"{out_dir / 'index.html'} is a test build (it has the test toolbar), "
+            "so it is not packaged for learners. Rebuild without --test-mode, "
+            "or add --allow-test-build to package it for testing in an LMS."
+        )
+    manifest_title = "[TEST] " + title if is_test else title
     versions = ["1.2", "2004"] if scorm == "both" else [scorm]
     quiz_exists = (out_dir / QUIZ_JSON_NAME).exists()
     if extra_files is None:  # 'package' alone: keep what 'build' listed, e.g. the video
@@ -134,14 +150,21 @@ def _package_scorm_versions(
     zip_paths = []
     for version in versions:
         generate_manifest(
-            title, out_dir, include_quiz=quiz_exists, scorm_version=version, extra_files=extra_files,
+            manifest_title, out_dir, include_quiz=quiz_exists, scorm_version=version, extra_files=extra_files,
         )
         suffix = "" if not multi else ("_12" if version == "1.2" else "_2004")
-        zip_name = package_basename(title) + f"_SCORM{suffix}.zip"
+        zip_name = package_basename(title) + f"_SCORM{suffix}" + ("_TEST" if is_test else "") + ".zip"
         zip_path = out_dir / zip_name
         create_scorm_package(str(out_dir), str(zip_path))
         zip_paths.append(zip_path)
     return zip_paths
+
+
+def _echo_test_build_next_steps(out_dir: Path) -> None:
+    click.echo("TEST BUILD: has the test toolbar. Not for learners.")
+    click.echo(f'Try it with:  scorm-scorcher preview --input "{out_dir}" --open')
+    click.echo("To use it in a real LMS for testing: package --allow-test-build "
+               "(the zip name ends in _TEST).")
 
 
 def _echo_quiz_source() -> None:
@@ -284,6 +307,11 @@ def quiz(input_dir: str, num_questions: int, xlsx: bool) -> None:
     help="SCORM manifest version to write. Use 'package --scorm both' to also "
          "produce a second version at packaging time.",
 )
+@click.option(
+    "--test-mode", is_flag=True, default=False,
+    help="Add the test toolbar: skip the watch gate, jump around, auto-answer "
+         "the quiz, preview certificates. For checking a course, not for learners.",
+)
 @_certificate_options
 def build(
     video: str,
@@ -294,6 +322,7 @@ def build(
     video_expiry: str | None,
     license_message: str | None,
     scorm: str,
+    test_mode: bool,
     logo: str | None,
     signer_name: str | None,
     signer_title: str | None,
@@ -323,7 +352,7 @@ def build(
 
         html_path = generate_player_html(
             transcript, sections, title, out_dir, video, resolved_mode,
-            effective_expiry, license_message,
+            effective_expiry, license_message, test_mode=test_mode,
         )
         manifest_path = generate_manifest(
             title, out_dir, include_quiz=quiz_exists, scorm_version=scorm,
@@ -332,7 +361,10 @@ def build(
 
         click.echo(f"Player:     {html_path}" + ("  (with quiz)" if quiz_exists else ""))
         click.echo(f"Manifest:   {manifest_path}")
-        click.echo("Build complete. Run 'package' to create the SCORM zip.")
+        if test_mode:
+            _echo_test_build_next_steps(out_dir)
+        else:
+            click.echo("Build complete. Run 'package' to create the SCORM zip.")
 
     except (FileNotFoundError, RuntimeError, ValueError) as exc:
         raise click.ClickException(str(exc))
@@ -346,11 +378,16 @@ def build(
     help="SCORM manifest version(s) to package. 'both' regenerates the manifest "
          "and produces a separate zip for each version.",
 )
-def package_cmd(input_dir: str, title: str, scorm: str) -> None:
+@click.option(
+    "--allow-test-build", is_flag=True, default=False,
+    help="Package a test build anyway, for testing in an LMS. The zip name ends "
+         "in _TEST and the course title starts with [TEST].",
+)
+def package_cmd(input_dir: str, title: str, scorm: str, allow_test_build: bool) -> None:
     """Bundle built assets into a SCORM-compliant zip file."""
     try:
         out_dir = Path(input_dir)
-        zip_paths = _package_scorm_versions(title, out_dir, scorm)
+        zip_paths = _package_scorm_versions(title, out_dir, scorm, allow_test_build=allow_test_build)
         for zip_path in zip_paths:
             click.echo(f"SCORM package: {zip_path}")
 
@@ -397,6 +434,11 @@ def package_cmd(input_dir: str, title: str, scorm: str) -> None:
     help="SCORM manifest version(s) to package. 'both' produces a separate zip "
          "for each version.",
 )
+@click.option(
+    "--test-mode", is_flag=True, default=False,
+    help="Add the test toolbar: skip the watch gate, jump around, auto-answer "
+         "the quiz, preview certificates. For checking a course, not for learners.",
+)
 @_certificate_options
 def run_pipeline(
     video: str,
@@ -413,6 +455,7 @@ def run_pipeline(
     video_expiry: str | None,
     license_message: str | None,
     scorm: str,
+    test_mode: bool,
     logo: str | None,
     signer_name: str | None,
     signer_title: str | None,
@@ -421,6 +464,7 @@ def run_pipeline(
 
     Pauses after generating sections and quiz questions so you can edit
     them before the final build. Use --auto to skip review prompts.
+    With --test-mode it stops after the build (a test build is not packaged).
     """
     try:
         resolved_mode = _resolve_video_mode(video, video_mode, allow_youtube)
@@ -497,9 +541,18 @@ def run_pipeline(
         click.echo("\n[3/4] Building SCORM assets…")
         html_path = generate_player_html(
             transcript, sections, title, out_dir, video, resolved_mode,
-            effective_expiry, license_message,
+            effective_expiry, license_message, test_mode=test_mode,
         )
         click.echo(f"      Player   : {html_path}")
+
+        if test_mode:
+            generate_manifest(
+                title, out_dir, include_quiz=True, scorm_version="2004" if scorm == "2004" else "1.2",
+                extra_files=_embedded_files(video, resolved_mode, out_dir),
+            )
+            click.echo("\n[4/4] Packaging skipped.")
+            _echo_test_build_next_steps(out_dir)
+            return
 
         # ── 4 / 4  PACKAGE ───────────────────────────────────────────────
         click.echo("\n[4/4] Packaging SCORM zip…")
@@ -514,6 +567,58 @@ def run_pipeline(
 
     except (FileNotFoundError, EnvironmentError, RuntimeError, ImportError, ValueError) as exc:
         raise click.ClickException(str(exc))
+
+
+@main.command("preview")
+@click.option("--input", "input_dir", required=True, help="Built course folder (the one with index.html).")
+@click.option("--port", default=8000, show_default=True, help="Port on this computer.")
+@click.option(
+    "--lms", type=click.Choice(LMS_CHOICES), default=None,
+    help="Mock LMS version: scorm12, scorm2004, or none. Default: the version in "
+         "the folder's imsmanifest.xml (SCORM 2004 if there is none).",
+)
+@click.option("--open", "open_browser", is_flag=True, default=False, help="Open the course in your web browser.")
+def preview_cmd(input_dir: str, port: int, lms: str | None, open_browser: bool) -> None:
+    """Preview a built course on this computer, with a mock LMS.
+
+    The mock LMS records what the course would send to a real LMS (status,
+    score, answers, saved progress) and flags values a strict LMS would
+    reject. Its data is kept in this browser until you click "Clear data".
+    Press Ctrl+C to stop.
+    """
+    folder = Path(input_dir)
+    if not (folder / "index.html").is_file():
+        raise click.ClickException(
+            f"No index.html in {folder}. Run 'build' for this folder first "
+            "(or check the --input path)."
+        )
+    lms = lms or lms_from_manifest(folder)
+    try:
+        server = make_server(folder, port, lms)
+    except OSError as exc:
+        raise click.ClickException(
+            f"Can't start the preview on port {port} ({exc.strerror or exc}). "
+            f"Another preview may still be running: stop it, or use --port {port + 1}."
+        )
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    label = {"scorm12": "SCORM 1.2", "scorm2004": "SCORM 2004"}.get(lms)
+    lines = [(f"Course (mock LMS, {label}):", f"{base}{LMS_PATH}")] if label else []
+    lines.append(("Course (no LMS):", f"{base}/"))
+    width = max(len(name) for name, _ in lines)
+    for name, url in lines:
+        click.echo(f"{name.ljust(width)} {url}")
+    if build_kind(folder) == BUILD_KIND_TEST:
+        click.echo("This is a test build: the test toolbar is in the bottom-right corner.")
+    click.echo("Press Ctrl+C to stop.")
+    if open_browser:
+        import webbrowser
+        webbrowser.open(f"{base}{LMS_PATH}" if label else f"{base}/")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        click.echo("\nPreview stopped.")
+    finally:
+        server.server_close()
 
 
 if __name__ == "__main__":

@@ -33,6 +33,12 @@ PLAYER_FILES = ("index.html", BRANDING_NAME, SCORM_SHIM_NAME)
 
 _PLACEHOLDER = re.compile(r"\{\{([A-Z_]+)\}\}")
 
+# Test builds carry a toolbar for checking a course quickly; production builds
+# contain none of its code. The <meta> marker says which kind a page is.
+BUILD_KIND_TEST = "test"
+BUILD_KIND_PRODUCTION = "production"
+_BUILD_MARKER = re.compile(r'<meta name="scorm-scorcher-build" content="([a-z]+)"')
+
 
 def _fill(template: str, values: dict) -> str:
     """Replace every {{NAME}} in one pass.
@@ -180,6 +186,30 @@ def _certificate_html(output_dir: Path) -> str:
     return _fill(partial, {"CERT_LOGO": logo_html, "CERT_SIGNER": signer_html})
 
 
+def _test_tools() -> dict:
+    """Placeholder values that add the test toolbar to a test build."""
+    read = lambda name: (TEMPLATE_DIR / name).read_text(encoding="utf-8")
+    return {
+        "TEST_API": read("test_api.js"),
+        "TEST_TOOLS": (
+            "<style>\n" + read("test_tools.css") + "</style>\n"
+            "<script>\n" + read("test_tools.js") + "</script>"
+        ),
+    }
+
+
+def build_kind(output_dir: Path) -> str:
+    """"test" or "production" for the index.html in output_dir.
+
+    A page built before the marker existed counts as production.
+    """
+    page = output_dir / "index.html"
+    if not page.is_file():
+        return BUILD_KIND_PRODUCTION
+    match = _BUILD_MARKER.search(page.read_text(encoding="utf-8"))
+    return match.group(1) if match else BUILD_KIND_PRODUCTION
+
+
 DEFAULT_LICENSE_MESSAGE = (
     "This training license has expired. Please contact FCI Tradecraft to renew access."
 )
@@ -194,8 +224,13 @@ def generate_player_html(
     video_mode: str,
     video_expiry: str | None = None,
     license_message: str | None = None,
+    test_mode: bool = False,
 ) -> Path:
     """Render the lesson page (video player + quiz) into output_dir/index.html.
+
+    test_mode adds the test toolbar (gate off by default, quiz auto-answer,
+    certificate previews, saved-progress viewer) and marks the page as a test
+    build, which 'package' refuses to zip unless told to.
 
     If output_dir/quiz.json exists, its questions are built into the page. The
     quiz stays hidden until the learner has watched the whole video once; on
@@ -253,6 +288,8 @@ def generate_player_html(
         "VIDEO_EXPIRY": expiry_value,
         "LICENSE_MESSAGE_JSON": _script_json(license_message or DEFAULT_LICENSE_MESSAGE),
         "CERTIFICATE_PARTIAL": _certificate_html(output_dir),
+        "BUILD_KIND": BUILD_KIND_TEST if test_mode else BUILD_KIND_PRODUCTION,
+        **(_test_tools() if test_mode else {"TEST_API": "", "TEST_TOOLS": ""}),
     })
 
     out = output_dir / "index.html"

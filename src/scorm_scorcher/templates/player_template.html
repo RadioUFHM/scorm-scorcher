@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="scorm-scorcher-build" content="{{BUILD_KIND}}" />
   <title>{{TITLE}}</title>
   <link rel="stylesheet" href="branding.css" />
 
@@ -300,8 +301,10 @@
      maxw    furthest point reached by normal playback (skip-ahead limit)
      watched true once the whole video has been watched; unlocks everything
      quiz    in-progress quiz: { cur, ans: [chosen option index per answer] }
-     name    name typed for the certificate when the LMS supplied none */
-  const state = { v: 2, pos: 0, maxw: 0, watched: false, quiz: null, name: "" };
+     name    name typed for the certificate when the LMS supplied none
+     ix      next free cmi.interactions index, so a resumed session or a
+             retake adds new interactions instead of overwriting old ones */
+  const state = { v: 2, pos: 0, maxw: 0, watched: false, quiz: null, name: "", ix: 0 };
   let lmsStatus = "";
   let lastSavedSec = -1;
   const SAVE_EVERY_SEC = 10;
@@ -318,31 +321,33 @@
         state.watched = !!d.watched;
         state.quiz = d.quiz || null;
         state.name = typeof d.name === "string" ? d.name.slice(0, 80) : "";
+        state.ix = d.ix > 0 ? Math.floor(d.ix) : 0;
       } else if (d.v === 1 && d.pos > 0) {
         state.pos = state.maxw = d.pos;   // saved by an older build of this page
       }
     } catch (e) { /* unreadable saved state: start fresh */ }
   }
 
-  function saveState() {
-    if (!ScormShim.isActive() || licenseExpired) return;
+  function suspendString() {
     let s = JSON.stringify(state);
     if (s.length > 4000) {               // SCORM 1.2 caps suspend_data at 4096
       s = JSON.stringify(Object.assign({}, state, { quiz: null }));
     }
-    ScormShim.setSuspendData(s);
+    return s;
+  }
+
+  function saveState() {
+    if (!ScormShim.isActive() || licenseExpired) return;
+    ScormShim.setSuspendData(suspendString());
     ScormShim.commit();
   }
 
   function scormInit() {
-    if (!ScormShim.init()) {
-      // Local preview only (no LMS, nothing is recorded): ?unlock skips the
-      // first-viewing gate so the quiz can be checked without a full watch.
-      if (/[?&]unlock\b/.test(location.search)) state.watched = true;
-      return;
-    }
+    if (!ScormShim.init()) return;
     lmsStatus = ScormShim.getStatus();
     loadState();
+    // Never reuse an index the LMS already holds (e.g. saved by an older build).
+    state.ix = Math.max(state.ix, ScormShim.interactionCount());
     // Reaching the quiz (or finishing a quiz-less lesson) means it was watched.
     if (lmsStatus === "passed" || lmsStatus === "failed" || lmsStatus === "completed") {
       state.watched = true;
@@ -355,7 +360,7 @@
       if (licenseExpired) return;
       const t = currentTime();
       if (t > 0) state.pos = Math.floor(t);
-      ScormShim.setSuspendData(JSON.stringify(state));
+      ScormShim.setSuspendData(suspendString());
       ScormShim.setExit(lmsStatus === "passed" ? "normal" : "suspend");
     });
   }
@@ -374,11 +379,28 @@
     saveState();
   }
 
+  function videoDuration() {
+    if (videoPlayer) return videoPlayer.duration || 0;
+    if (youtubePlayer && youtubePlayer.getDuration) return youtubePlayer.getDuration() || 0;
+    return 0;
+  }
+
+  function seekTo(sec) {
+    if (isYouTube && youtubePlayer) {
+      youtubePlayer.seekTo(sec, true);
+      youtubePlayer.playVideo();
+    } else if (videoPlayer) {
+      videoPlayer.currentTime = sec;
+      videoPlayer.play();
+    }
+  }
+
   /* ── First-viewing gate ─────────────────────────────────────── */
   let lastTime = 0;
+  let gateOff = false;   // only a test build's toolbar turns the gate off
 
   function canReach(sec) {
-    return state.watched || sec <= state.maxw + 1;
+    return gateOff || state.watched || sec <= state.maxw + 1;
   }
 
   function trackProgress(t) {
@@ -388,7 +410,7 @@
   }
 
   function flashNotice() {
-    if (state.watched || !hasQuiz) return;
+    if (state.watched || gateOff || !hasQuiz) return;
     watchNotice.classList.add("flash");
     setTimeout(() => watchNotice.classList.remove("flash"), 1200);
   }
@@ -398,7 +420,7 @@
       link.classList.toggle("locked", !canReach(parseFloat(link.dataset.start)));
     });
     const quizLink = document.getElementById("quiz-link");
-    if (quizLink) quizLink.classList.toggle("locked", !state.watched);
+    if (quizLink) quizLink.classList.toggle("locked", !state.watched && !gateOff);
   }
 
   function exitFullscreen() {
@@ -526,7 +548,7 @@
     const correctAnswer = correctStr(q);
     const ok = isRight(current);
 
-    ScormShim.recordInteraction(current, "Q" + (current + 1), userAnswer, correctAnswer, ok);
+    recordAnswer(current, q, choice, opts.indexOf(correctAnswer), ok);
 
     document.querySelectorAll('input[name="answer"]').forEach((r) => { r.disabled = true; });
     document.querySelectorAll("#question-view .option").forEach((label) => {
@@ -547,6 +569,20 @@
     saveQuiz();
     document.getElementById("submit-btn").classList.add("hidden");
     document.getElementById("next-btn").classList.remove("hidden");
+  }
+
+  /* Each submission is a new interaction at the next free index. */
+  function recordAnswer(i, q, choice, correctIdx, ok) {
+    if (!ScormShim.isActive()) return;
+    const tf = q.type === "true_false";   // options are ["True", "False"]
+    ScormShim.recordInteraction(state.ix++, {
+      id: "Q" + (i + 1),
+      type: tf ? "true-false" : "choice",
+      response: tf ? choice === 0 : choice,
+      correct: correctIdx < 0 ? null : (tf ? correctIdx === 0 : correctIdx),
+      result: ok,
+      description: q.prompt
+    });
   }
 
   function nextQuestion() {
@@ -664,16 +700,6 @@
     transcriptTable.appendChild(row);
   });
 
-  function seekTo(sec) {
-    if (isYouTube && youtubePlayer) {
-      youtubePlayer.seekTo(sec, true);
-      youtubePlayer.playVideo();
-    } else if (videoPlayer) {
-      videoPlayer.currentTime = sec;
-      videoPlayer.play();
-    }
-  }
-
   sections.forEach((sec, idx) => {
     const li = document.createElement("li");
     const link = document.createElement("a");
@@ -695,7 +721,7 @@
     link.textContent = "Quiz";
     link.addEventListener("click", (e) => {
       e.preventDefault();
-      if (!state.watched) { flashNotice(); return; }
+      if (!state.watched && !gateOff) { flashNotice(); return; }
       revealQuiz(true);
     });
     li.appendChild(link);
@@ -763,7 +789,9 @@
       }
     }, { once: true });
 
-    videoPlayer.addEventListener("seeking", () => {
+    // Pull a jump past the limit back once the browser has finished it.
+    // Doing it during "seeking" can leave a paused video stuck, unable to play.
+    videoPlayer.addEventListener("seeked", () => {
       if (!canReach(videoPlayer.currentTime)) {
         videoPlayer.currentTime = state.maxw;
         flashNotice();
@@ -771,13 +799,14 @@
     });
 
     videoPlayer.addEventListener("ratechange", () => {
-      if (!state.watched && videoPlayer.playbackRate > MAX_FIRST_VIEW_RATE) {
+      if (!state.watched && !gateOff && videoPlayer.playbackRate > MAX_FIRST_VIEW_RATE) {
         videoPlayer.playbackRate = MAX_FIRST_VIEW_RATE;
       }
     });
 
     videoPlayer.addEventListener("timeupdate", () => {
-      if (licenseExpired || videoPlayer.seeking) return;
+      // Ignore the moment between a blocked jump and the pull-back.
+      if (licenseExpired || videoPlayer.seeking || !canReach(videoPlayer.currentTime)) return;
       onTick(videoPlayer.currentTime);
     });
 
@@ -808,7 +837,7 @@
                 flashNotice();
                 return;
               }
-              if (!state.watched && youtubePlayer.getPlaybackRate() > MAX_FIRST_VIEW_RATE) {
+              if (!state.watched && !gateOff && youtubePlayer.getPlaybackRate() > MAX_FIRST_VIEW_RATE) {
                 youtubePlayer.setPlaybackRate(MAX_FIRST_VIEW_RATE);
               }
               onTick(t);
@@ -825,6 +854,8 @@
     };
   }
   } // end setUpPlayer
+{{TEST_API}}
 </script>
+{{TEST_TOOLS}}
 </body>
 </html>
