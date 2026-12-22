@@ -13,11 +13,13 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 
-def _run_ffmpeg(cmd: List[str]) -> None:
+def _run_ffmpeg(cmd: List[str]) -> str:
+    """Run ffmpeg and return what it printed to stderr."""
     result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
         stderr = result.stderr.strip() or "Unknown ffmpeg error"
         raise RuntimeError(f"ffmpeg command failed: {stderr}")
+    return result.stderr
 
 
 def _is_url(source: str) -> bool:

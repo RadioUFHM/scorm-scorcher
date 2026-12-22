@@ -32,6 +32,16 @@ from .transcript import (
     save_sections,
 )
 from .transcription import transcribe_to_srt
+from .trimming import (
+    DEFAULT_MIN_SILENCE,
+    DEFAULT_PADDING,
+    DEFAULT_THRESHOLD,
+    TrimPlan,
+    format_time,
+    parse_time,
+    plan_trim,
+    trim_video,
+)
 from .video_processing import embedded_video_name, process_video
 
 
@@ -566,6 +576,103 @@ def run_pipeline(
         click.echo("─" * 60)
 
     except (FileNotFoundError, EnvironmentError, RuntimeError, ImportError, ValueError) as exc:
+        raise click.ClickException(str(exc))
+
+
+def _echo_trim_report(plan: TrimPlan, all_cuts: bool = False) -> None:
+    removed = plan.duration - plan.new_duration
+    click.echo(f"Original length: {format_time(plan.duration)}")
+    click.echo(f"New length:      {format_time(plan.new_duration)}")
+    click.echo(f"Time removed:    {format_time(removed)} ({100 * removed / plan.duration:.1f}%)")
+    click.echo(f"Cuts:            {len(plan.cuts)}")
+
+    def show(cuts) -> None:
+        for start, end in cuts:
+            click.echo(
+                f"  {format_time(start):>9} to {format_time(end):>9}  ({end - start:.1f} s)"
+                f"   new video: {format_time(plan.new_position(start))}"
+            )
+
+    click.echo("\nLongest cuts (times in the original video):")
+    show(sorted(plan.cuts, key=lambda cut: cut[0] - cut[1])[:5])
+    if all_cuts:
+        click.echo("\nAll cuts, in order:")
+        show(plan.cuts)
+
+
+@main.command("trim")
+@click.option("--video", required=True, help="Video file on this computer.")
+@click.option(
+    "--output", default=None,
+    help="Trimmed file to write (.mp4). Default: <input name>_trimmed.mp4, next to the input.",
+)
+@click.option(
+    "--min-silence", type=click.FloatRange(min=0.1), default=DEFAULT_MIN_SILENCE, show_default=True,
+    help="Only pauses longer than this many seconds are cut. Raise it to cut less.",
+)
+@click.option(
+    "--threshold", default=DEFAULT_THRESHOLD, show_default=True,
+    help="How quiet counts as silence. -30dB cuts more, -40dB cuts less.",
+)
+@click.option(
+    "--padding", type=click.FloatRange(min=0), default=DEFAULT_PADDING, show_default=True,
+    help="Seconds of pause to keep on each side of a cut.",
+)
+@click.option("--start", default=None, help="Drop everything before this time, e.g. 2:15, silent or not.")
+@click.option("--end", default=None, help="Drop everything after this time, e.g. 31:40, silent or not.")
+@click.option("--dry-run", is_flag=True, default=False, help="Only list what would be cut; write no video.")
+def trim_cmd(
+    video: str,
+    output: str | None,
+    min_silence: float,
+    threshold: str,
+    padding: float,
+    start: str | None,
+    end: str | None,
+    dry_run: bool,
+) -> None:
+    """Cut dead air from a video (optional; no SCORM involved).
+
+    Writes a new, shorter file and never changes the original. Long pauses
+    are shortened, not removed completely, so speech doesn't sound clipped.
+    """
+    if video.startswith(("http://", "https://")):
+        raise click.ClickException("trim works on a file on this computer, not a web link. Download the video first.")
+    try:
+        src = Path(video)
+        out_path = Path(output) if output else src.with_name(f"{src.stem}_trimmed.mp4")
+        if not src.is_file():
+            raise FileNotFoundError(f"Video file not found: {src}")
+        if out_path.suffix.lower() != ".mp4":
+            raise ValueError("The --output name must end in .mp4.")
+        if not out_path.parent.is_dir():
+            raise FileNotFoundError(f"The output folder doesn't exist: {out_path.parent}")
+        if out_path.exists() and out_path.samefile(src):
+            raise ValueError("The output is the same file as the input. The original is never overwritten.")
+        start_seconds = parse_time(start) if start else 0.0
+        end_seconds = parse_time(end) if end else None
+
+        click.echo(f"Listening for pauses in {src} …")
+        plan = plan_trim(src, min_silence, threshold, padding, start_seconds, end_seconds)
+        if not plan.cuts:
+            click.echo(
+                "No pauses long enough to cut were found, so no new video was written. "
+                "To cut more, try --threshold -30dB or --min-silence 0.6."
+            )
+            return
+        _echo_trim_report(plan, all_cuts=dry_run)
+        if dry_run:
+            click.echo("\nDry run: no video was written. Run it again without --dry-run to make the trimmed copy.")
+            return
+
+        if out_path.exists():
+            click.confirm(f"\n{out_path} already exists. Replace it?", abort=True)
+        click.echo("\nWriting the trimmed video. This can take several minutes…")
+        encoder = trim_video(src, out_path, plan)
+        click.echo(f"Encoder:         {encoder}")
+        click.echo(f"Trimmed video:   {out_path}")
+
+    except (FileNotFoundError, EnvironmentError, RuntimeError, ValueError) as exc:
         raise click.ClickException(str(exc))
 
 
