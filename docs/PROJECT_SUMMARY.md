@@ -53,7 +53,6 @@ One command produces a single course page with:
   interactions, resume, skip-ahead blocked, and learner name on the certificate.
 - **Open a dev → main PR** when Rio is ready.
 - Possible follow-ups (not started):
-  - a built-in `preview` command, so `npx http-server` isn't needed
   - recording time spent (`cmi.session_time` is not set, so LMSs show 0 time)
   - the quiz model is hardcoded to `claude-haiku-4-5`
   - `anthropic` is an optional extra, not a base dependency
@@ -78,10 +77,13 @@ scorm-scorcher quiz    --input output_folder/lesson --num-questions 10
 scorm-scorcher build   --video … --input output_folder/lesson --title "…"
 scorm-scorcher package --input output_folder/lesson --title "…" --scorm both
 
-# Preview locally (no LMS): the server must support range requests
-cd output_folder/lesson && npx --yes http-server -p 8000
-#   http://localhost:8000/          normal (quiz locked)
-#   http://localhost:8000/?unlock   skip the gate (preview only)
+# Test build: toolbar to skip the gate, auto-answer the quiz, preview certificates
+scorm-scorcher build --video … --input output_folder/lesson --title "…" --test-mode
+
+# Preview locally with a mock LMS (logs SCORM calls, flags bad values)
+scorm-scorcher preview --input output_folder/lesson --open
+#   http://127.0.0.1:8000/__lms__/   course in the mock LMS
+#   http://127.0.0.1:8000/           course with no LMS
 ```
 
 ## Architecture
@@ -123,6 +125,7 @@ never leak into a course.
 | `quiz_generation.py` | Claude (preferred) → OpenAI → word-blanking fallback; answer shuffling; JSON/XLSX export |
 | `builder.py` | Renders `index.html` from templates (one-pass `{{PLACEHOLDER}}` fill, script-safe JSON); certificate settings and logo; SCORM 1.2/2004 manifest |
 | `scorm_packager.py` | Reads the manifest and zips exactly the listed files |
+| `preview.py` | `preview` command: local server with HTTP range support, and the mock LMS page at `/__lms__/` |
 
 ### The course page (`templates/`)
 
@@ -132,6 +135,8 @@ never leak into a course.
 | `certificate_partial.html` | Certificate layout, print styles, and the typed-name form; inserted into the page at build time |
 | `scorm-shim.js` | One small layer over both SCORM APIs: finds the LMS, maps 1.2 and 2004 field names, and saves progress and sets `cmi.exit` before the session closes |
 | `branding.css` | Shared base styles |
+| `test_api.js`, `test_tools.js`, `test_tools.css` | Test builds only: the toolbar and the small `window.__ss_test` API it uses. Not in production builds |
+| `mock_lms.html` | The `preview` command's mock LMS (SCORM 1.2 and 2004 API, call log, value checks). Never packaged |
 
 **One page, one SCO.** The video and quiz live in the same `index.html`, so
 the LMS sees one activity with one result, and the quiz can't be opened from
@@ -143,9 +148,9 @@ preserved at tag `archive/two-page-quiz-2026-11-16`.
 | Event | SCORM data |
 |---|---|
 | Launch (not yet passed) | `completion_status = incomplete` (2004) / `lesson_status = incomplete` (1.2) |
-| Every ~10 s and on exit | `suspend_data` = `{v:2, pos, maxw, watched, quiz:{cur, ans}, name}` |
+| Every ~10 s and on exit | `suspend_data` = `{v:2, pos, maxw, watched, quiz:{cur, ans}, name, ix}` (`ix` = next free interaction index) |
 | Leaving before passing | `cmi.exit = suspend`, so the next launch resumes |
-| Each quiz answer | `cmi.interactions.N`: id, learner response, correct pattern, result |
+| Each quiz answer | A new `cmi.interactions.N` (N from `ix`, never reused): id `Q1`…, type `choice` or `true-false`, answer codes (`a`, `b`… / `t`,`f` in 1.2, `true`,`false` in 2004), result, and in 2004 the question as description |
 | Quiz finished | Score (0–100) and passed/failed (80% mastery). A retake never lowers a recorded pass |
 | No quiz in the course | Marked `completed` once the video has been watched |
 

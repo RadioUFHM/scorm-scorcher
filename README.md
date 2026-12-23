@@ -68,16 +68,39 @@ long video. Leave Terminal open. Look for these lines:
 Paste these two lines into Terminal, one at a time (change the CAPITALS):
 
 ```
-cd ~/"Documents/New_Code_Files_Git/scorm-scorcher/output_folder/YOUR COURSE TITLE"
+cd ~/Documents/New_Code_Files_Git/scorm-scorcher
 ```
 
 ```
-npx --yes http-server -p 8000
+scorm-scorcher preview --input "output_folder/YOUR COURSE TITLE" --open
 ```
 
-Then open http://localhost:8000/ in your browser. To try the quiz without
-watching the whole video, open http://localhost:8000/?unlock instead. When
-you're done, go back to Terminal and press **Ctrl+C**.
+Your browser opens the course inside a **mock LMS**: a pretend LMS on your
+own computer. The right-hand side lists everything the course sends to the
+LMS (status, score, answers, saved progress) and shows anything a real LMS
+would reject in red. Useful buttons at the top:
+
+- **Relaunch**: close and reopen the course, as if the learner came back later.
+- **Clear data**: start over as a brand-new learner.
+
+When you're done, go back to Terminal and press **Ctrl+C**.
+
+### Test a course quickly (test mode)
+
+To check the quiz, certificate, and tracking without watching the whole
+video, make a **test build**: add `--test-mode` to the `run` or `build`
+command, then preview it as above. A red **TEST BUILD** panel appears in the
+bottom-right corner. With it you can:
+
+- skip the "watch first" rule, jump to any chapter, or play at up to 16x
+- answer the whole quiz in one click: all right, all wrong, just pass, or just fail
+- preview the certificate with any name, including a very long one
+- see the saved progress and how close it is to the SCORM 1.2 size limit
+
+A test build is never zipped for learners: `package` refuses it. When you're
+happy, run `build` again **without** `--test-mode` and then `package`.
+(For trying a test build in a real LMS, `package --allow-test-build` makes a
+zip whose name ends in `_TEST` and whose title starts with `[TEST]`.)
 
 ### If something goes wrong
 
@@ -230,7 +253,12 @@ folder and is not packaged.)
 
 Treat the quiz as a completion and comprehension check, not a secure exam.
 Each answer, and the correct response, is also sent to the LMS through
-`cmi.interactions`, so an administrator can review attempts there.
+`cmi.interactions`, so an administrator can review attempts there. Answers are
+sent as option letters in the order shown in `quiz.json` (`a` is the first
+option), because SCORM does not accept the answer text itself; in SCORM 2004
+the question text goes in the interaction's description. Every submission,
+including retakes and answers after a resume, is a new interaction, so earlier
+ones are never overwritten.
 
 ## Testing
 
@@ -240,32 +268,55 @@ Each answer, and the correct response, is also sent to the LMS through
 pytest
 ```
 
-### Preview a build in your browser (no LMS needed)
-
-SCORM tracking calls are all silent no-ops when no LMS API is present, so you
-can preview a build directly in a plain browser:
+Browser tests (optional) run the real page in Chromium against the mock LMS,
+for both SCORM versions. They are skipped unless Playwright is installed:
 
 ```
-scorm-scorcher build --video lesson.mp4 --input ./build --title "My Lesson"
-cd build
-npx --yes http-server -p 8000
+pip install -e .[browser]
+python -m playwright install chromium
+pytest            # or: pytest -m browser
 ```
 
-Then open `http://localhost:8000/` in your browser. Use a server that supports
-HTTP range requests, like `http-server`: Python's `python3 -m http.server`
-does not, so the browser can't jump around in the video and chapter links
-restart it from 0:00. Serving over `http://` rather than double-clicking the
-file also avoids browser quirks with local video/iframe playback.
+### Preview a build: `scorm-scorcher preview`
 
-The quiz stays locked until the whole video has played. To check the quiz
-without watching, open `http://localhost:8000/?unlock`. This only works with
-no LMS present; inside an LMS the gate always applies.
+```
+scorm-scorcher preview --input ./build [--port 8000] [--lms scorm12|scorm2004|none] [--open]
+```
 
-This lets you check video playback, transcript sync, the quiz flow and
-feedback, the certificate (pass the quiz to see it), and the license-expired
-panel — rebuild with `--video-mode url --video-expiry 2020-01-01` to see that
-panel. It won't exercise real SCORM score/resume tracking, since that
-requires an actual LMS API.
+A small local server (Python standard library, bound to 127.0.0.1 only) with
+HTTP range support, so video seeking and chapter links work. It prints two
+addresses:
+
+- `/__lms__/`: the course inside a **mock LMS** (`--lms` picks SCORM 1.2 or
+  2004; by default it follows the folder's `imsmanifest.xml`). It provides the
+  SCORM API, keeps the data in browser storage, logs every call, and flags
+  values a strict LMS would reject: wrong-version element names, interaction
+  formats, interactions out of order or set before their `id`/`type`,
+  `suspend_data` over 4,096 characters in 1.2, scores outside 0–100. Buttons:
+  **Relaunch** (Terminate, reload, Initialize — tests resume), **Clear data**,
+  **Download CMI JSON**.
+- `/`: the course with no LMS (nothing is recorded).
+
+### Test builds: `--test-mode`
+
+`build --test-mode` and `run --test-mode` add a test toolbar to `index.html`
+and mark it `<meta name="scorm-scorcher-build" content="test">`. Production
+builds contain none of the toolbar code (`content="production"`). The toolbar
+uses the player's own functions, so what it does is what a learner's clicks
+would do:
+
+| Group | Controls |
+|---|---|
+| Gate | Gate off (the default in test builds): free seeking, chapters and quiz unlocked; speed up to 16x |
+| Navigate | Jump to a chapter; jump to 5 s before the end (the real "video ended" path then runs); mark the video watched; go to quiz / results / certificate |
+| Quiz | Show the answer key; auto-answer all correct, all wrong, exactly the pass mark, or one below it (recorded as real answers) |
+| Certificate | Preview with a name (default "Test Learner"), a 60-character name, print preview |
+| Saved progress | `suspend_data` as JSON with its size against the 4,096-character 1.2 limit (amber from 3,500, red over 4,096); reset progress |
+
+`package` refuses a test build unless given `--allow-test-build`; then zip
+names end in `_TEST` and the manifest title starts with `[TEST] `. `run
+--test-mode` stops after the build. The old `?unlock` address is gone:
+learner builds ignore it, and test builds don't need it.
 
 ### Testing real SCORM tracking
 

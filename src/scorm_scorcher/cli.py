@@ -9,7 +9,9 @@ from pathlib import Path
 import click
 
 from .builder import (
+    BUILD_KIND_TEST,
     LOGO_SUFFIXES,
+    build_kind,
     QUIZ_JSON_NAME,
     certificate_files,
     find_brand_logo,
@@ -19,6 +21,7 @@ from .builder import (
     package_basename,
     update_certificate_settings,
 )
+from .preview import LMS_CHOICES, LMS_PATH, lms_from_manifest, make_server
 from .quiz_generation import generate_quiz_from_transcript, save_quiz_to_json, save_quiz_to_xlsx
 from .scorm_packager import create_scorm_package
 from .transcript import (
@@ -29,6 +32,16 @@ from .transcript import (
     save_sections,
 )
 from .transcription import transcribe_to_srt
+from .trimming import (
+    DEFAULT_MIN_SILENCE,
+    DEFAULT_PADDING,
+    DEFAULT_THRESHOLD,
+    TrimPlan,
+    format_time,
+    parse_time,
+    plan_trim,
+    trim_video,
+)
 from .video_processing import embedded_video_name, process_video
 
 
@@ -120,11 +133,24 @@ def _resolve_video_expiry(resolved_mode: str, video_expiry: str | None) -> str |
 
 def _package_scorm_versions(
     title: str, out_dir: Path, scorm: str, extra_files: list[str] | None = None,
+    allow_test_build: bool = False,
 ) -> list[Path]:
     """Regenerate imsmanifest.xml for each requested SCORM version and zip
     immediately after each regeneration. Cheap because index.html and its
     assets are built once and reused unchanged across every version — only
-    the manifest differs."""
+    the manifest differs.
+
+    A test build is refused unless allow_test_build is set; then the zip
+    name ends in _TEST and the course title starts with [TEST] so it can't
+    be mistaken for a learner course in an LMS."""
+    is_test = build_kind(out_dir) == BUILD_KIND_TEST
+    if is_test and not allow_test_build:
+        raise click.ClickException(
+            f"{out_dir / 'index.html'} is a test build (it has the test toolbar), "
+            "so it is not packaged for learners. Rebuild without --test-mode, "
+            "or add --allow-test-build to package it for testing in an LMS."
+        )
+    manifest_title = "[TEST] " + title if is_test else title
     versions = ["1.2", "2004"] if scorm == "both" else [scorm]
     quiz_exists = (out_dir / QUIZ_JSON_NAME).exists()
     if extra_files is None:  # 'package' alone: keep what 'build' listed, e.g. the video
@@ -134,14 +160,21 @@ def _package_scorm_versions(
     zip_paths = []
     for version in versions:
         generate_manifest(
-            title, out_dir, include_quiz=quiz_exists, scorm_version=version, extra_files=extra_files,
+            manifest_title, out_dir, include_quiz=quiz_exists, scorm_version=version, extra_files=extra_files,
         )
         suffix = "" if not multi else ("_12" if version == "1.2" else "_2004")
-        zip_name = package_basename(title) + f"_SCORM{suffix}.zip"
+        zip_name = package_basename(title) + f"_SCORM{suffix}" + ("_TEST" if is_test else "") + ".zip"
         zip_path = out_dir / zip_name
         create_scorm_package(str(out_dir), str(zip_path))
         zip_paths.append(zip_path)
     return zip_paths
+
+
+def _echo_test_build_next_steps(out_dir: Path) -> None:
+    click.echo("TEST BUILD: has the test toolbar. Not for learners.")
+    click.echo(f'Try it with:  scorm-scorcher preview --input "{out_dir}" --open')
+    click.echo("To use it in a real LMS for testing: package --allow-test-build "
+               "(the zip name ends in _TEST).")
 
 
 def _echo_quiz_source() -> None:
@@ -284,6 +317,11 @@ def quiz(input_dir: str, num_questions: int, xlsx: bool) -> None:
     help="SCORM manifest version to write. Use 'package --scorm both' to also "
          "produce a second version at packaging time.",
 )
+@click.option(
+    "--test-mode", is_flag=True, default=False,
+    help="Add the test toolbar: skip the watch gate, jump around, auto-answer "
+         "the quiz, preview certificates. For checking a course, not for learners.",
+)
 @_certificate_options
 def build(
     video: str,
@@ -294,6 +332,7 @@ def build(
     video_expiry: str | None,
     license_message: str | None,
     scorm: str,
+    test_mode: bool,
     logo: str | None,
     signer_name: str | None,
     signer_title: str | None,
@@ -323,7 +362,7 @@ def build(
 
         html_path = generate_player_html(
             transcript, sections, title, out_dir, video, resolved_mode,
-            effective_expiry, license_message,
+            effective_expiry, license_message, test_mode=test_mode,
         )
         manifest_path = generate_manifest(
             title, out_dir, include_quiz=quiz_exists, scorm_version=scorm,
@@ -332,7 +371,10 @@ def build(
 
         click.echo(f"Player:     {html_path}" + ("  (with quiz)" if quiz_exists else ""))
         click.echo(f"Manifest:   {manifest_path}")
-        click.echo("Build complete. Run 'package' to create the SCORM zip.")
+        if test_mode:
+            _echo_test_build_next_steps(out_dir)
+        else:
+            click.echo("Build complete. Run 'package' to create the SCORM zip.")
 
     except (FileNotFoundError, RuntimeError, ValueError) as exc:
         raise click.ClickException(str(exc))
@@ -346,11 +388,16 @@ def build(
     help="SCORM manifest version(s) to package. 'both' regenerates the manifest "
          "and produces a separate zip for each version.",
 )
-def package_cmd(input_dir: str, title: str, scorm: str) -> None:
+@click.option(
+    "--allow-test-build", is_flag=True, default=False,
+    help="Package a test build anyway, for testing in an LMS. The zip name ends "
+         "in _TEST and the course title starts with [TEST].",
+)
+def package_cmd(input_dir: str, title: str, scorm: str, allow_test_build: bool) -> None:
     """Bundle built assets into a SCORM-compliant zip file."""
     try:
         out_dir = Path(input_dir)
-        zip_paths = _package_scorm_versions(title, out_dir, scorm)
+        zip_paths = _package_scorm_versions(title, out_dir, scorm, allow_test_build=allow_test_build)
         for zip_path in zip_paths:
             click.echo(f"SCORM package: {zip_path}")
 
@@ -397,6 +444,11 @@ def package_cmd(input_dir: str, title: str, scorm: str) -> None:
     help="SCORM manifest version(s) to package. 'both' produces a separate zip "
          "for each version.",
 )
+@click.option(
+    "--test-mode", is_flag=True, default=False,
+    help="Add the test toolbar: skip the watch gate, jump around, auto-answer "
+         "the quiz, preview certificates. For checking a course, not for learners.",
+)
 @_certificate_options
 def run_pipeline(
     video: str,
@@ -413,6 +465,7 @@ def run_pipeline(
     video_expiry: str | None,
     license_message: str | None,
     scorm: str,
+    test_mode: bool,
     logo: str | None,
     signer_name: str | None,
     signer_title: str | None,
@@ -421,6 +474,7 @@ def run_pipeline(
 
     Pauses after generating sections and quiz questions so you can edit
     them before the final build. Use --auto to skip review prompts.
+    With --test-mode it stops after the build (a test build is not packaged).
     """
     try:
         resolved_mode = _resolve_video_mode(video, video_mode, allow_youtube)
@@ -497,9 +551,18 @@ def run_pipeline(
         click.echo("\n[3/4] Building SCORM assets…")
         html_path = generate_player_html(
             transcript, sections, title, out_dir, video, resolved_mode,
-            effective_expiry, license_message,
+            effective_expiry, license_message, test_mode=test_mode,
         )
         click.echo(f"      Player   : {html_path}")
+
+        if test_mode:
+            generate_manifest(
+                title, out_dir, include_quiz=True, scorm_version="2004" if scorm == "2004" else "1.2",
+                extra_files=_embedded_files(video, resolved_mode, out_dir),
+            )
+            click.echo("\n[4/4] Packaging skipped.")
+            _echo_test_build_next_steps(out_dir)
+            return
 
         # ── 4 / 4  PACKAGE ───────────────────────────────────────────────
         click.echo("\n[4/4] Packaging SCORM zip…")
@@ -514,6 +577,155 @@ def run_pipeline(
 
     except (FileNotFoundError, EnvironmentError, RuntimeError, ImportError, ValueError) as exc:
         raise click.ClickException(str(exc))
+
+
+def _echo_trim_report(plan: TrimPlan, all_cuts: bool = False) -> None:
+    removed = plan.duration - plan.new_duration
+    click.echo(f"Original length: {format_time(plan.duration)}")
+    click.echo(f"New length:      {format_time(plan.new_duration)}")
+    click.echo(f"Time removed:    {format_time(removed)} ({100 * removed / plan.duration:.1f}%)")
+    click.echo(f"Cuts:            {len(plan.cuts)}")
+
+    def show(cuts) -> None:
+        for start, end in cuts:
+            click.echo(
+                f"  {format_time(start):>9} to {format_time(end):>9}  ({end - start:.1f} s)"
+                f"   new video: {format_time(plan.new_position(start))}"
+            )
+
+    click.echo("\nLongest cuts (times in the original video):")
+    show(sorted(plan.cuts, key=lambda cut: cut[0] - cut[1])[:5])
+    if all_cuts:
+        click.echo("\nAll cuts, in order:")
+        show(plan.cuts)
+
+
+@main.command("trim")
+@click.option("--video", required=True, help="Video file on this computer.")
+@click.option(
+    "--output", default=None,
+    help="Trimmed file to write (.mp4). Default: <input name>_trimmed.mp4, next to the input.",
+)
+@click.option(
+    "--min-silence", type=click.FloatRange(min=0.1), default=DEFAULT_MIN_SILENCE, show_default=True,
+    help="Only pauses longer than this many seconds are cut. Raise it to cut less.",
+)
+@click.option(
+    "--threshold", default=DEFAULT_THRESHOLD, show_default=True,
+    help="How quiet counts as silence. -30dB cuts more, -40dB cuts less.",
+)
+@click.option(
+    "--padding", type=click.FloatRange(min=0), default=DEFAULT_PADDING, show_default=True,
+    help="Seconds of pause to keep on each side of a cut.",
+)
+@click.option("--start", default=None, help="Drop everything before this time, e.g. 2:15, silent or not.")
+@click.option("--end", default=None, help="Drop everything after this time, e.g. 31:40, silent or not.")
+@click.option("--dry-run", is_flag=True, default=False, help="Only list what would be cut; write no video.")
+def trim_cmd(
+    video: str,
+    output: str | None,
+    min_silence: float,
+    threshold: str,
+    padding: float,
+    start: str | None,
+    end: str | None,
+    dry_run: bool,
+) -> None:
+    """Cut dead air from a video (optional; no SCORM involved).
+
+    Writes a new, shorter file and never changes the original. Long pauses
+    are shortened, not removed completely, so speech doesn't sound clipped.
+    """
+    if video.startswith(("http://", "https://")):
+        raise click.ClickException("trim works on a file on this computer, not a web link. Download the video first.")
+    try:
+        src = Path(video)
+        out_path = Path(output) if output else src.with_name(f"{src.stem}_trimmed.mp4")
+        if not src.is_file():
+            raise FileNotFoundError(f"Video file not found: {src}")
+        if out_path.suffix.lower() != ".mp4":
+            raise ValueError("The --output name must end in .mp4.")
+        if not out_path.parent.is_dir():
+            raise FileNotFoundError(f"The output folder doesn't exist: {out_path.parent}")
+        if out_path.exists() and out_path.samefile(src):
+            raise ValueError("The output is the same file as the input. The original is never overwritten.")
+        start_seconds = parse_time(start) if start else 0.0
+        end_seconds = parse_time(end) if end else None
+
+        click.echo(f"Listening for pauses in {src} …")
+        plan = plan_trim(src, min_silence, threshold, padding, start_seconds, end_seconds)
+        if not plan.cuts:
+            click.echo(
+                "No pauses long enough to cut were found, so no new video was written. "
+                "To cut more, try --threshold -30dB or --min-silence 0.6."
+            )
+            return
+        _echo_trim_report(plan, all_cuts=dry_run)
+        if dry_run:
+            click.echo("\nDry run: no video was written. Run it again without --dry-run to make the trimmed copy.")
+            return
+
+        if out_path.exists():
+            click.confirm(f"\n{out_path} already exists. Replace it?", abort=True)
+        click.echo("\nWriting the trimmed video. This can take several minutes…")
+        encoder = trim_video(src, out_path, plan)
+        click.echo(f"Encoder:         {encoder}")
+        click.echo(f"Trimmed video:   {out_path}")
+
+    except (FileNotFoundError, EnvironmentError, RuntimeError, ValueError) as exc:
+        raise click.ClickException(str(exc))
+
+
+@main.command("preview")
+@click.option("--input", "input_dir", required=True, help="Built course folder (the one with index.html).")
+@click.option("--port", default=8000, show_default=True, help="Port on this computer.")
+@click.option(
+    "--lms", type=click.Choice(LMS_CHOICES), default=None,
+    help="Mock LMS version: scorm12, scorm2004, or none. Default: the version in "
+         "the folder's imsmanifest.xml (SCORM 2004 if there is none).",
+)
+@click.option("--open", "open_browser", is_flag=True, default=False, help="Open the course in your web browser.")
+def preview_cmd(input_dir: str, port: int, lms: str | None, open_browser: bool) -> None:
+    """Preview a built course on this computer, with a mock LMS.
+
+    The mock LMS records what the course would send to a real LMS (status,
+    score, answers, saved progress) and flags values a strict LMS would
+    reject. Its data is kept in this browser until you click "Clear data".
+    Press Ctrl+C to stop.
+    """
+    folder = Path(input_dir)
+    if not (folder / "index.html").is_file():
+        raise click.ClickException(
+            f"No index.html in {folder}. Run 'build' for this folder first "
+            "(or check the --input path)."
+        )
+    lms = lms or lms_from_manifest(folder)
+    try:
+        server = make_server(folder, port, lms)
+    except OSError as exc:
+        raise click.ClickException(
+            f"Can't start the preview on port {port} ({exc.strerror or exc}). "
+            f"Another preview may still be running: stop it, or use --port {port + 1}."
+        )
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    label = {"scorm12": "SCORM 1.2", "scorm2004": "SCORM 2004"}.get(lms)
+    lines = [(f"Course (mock LMS, {label}):", f"{base}{LMS_PATH}")] if label else []
+    lines.append(("Course (no LMS):", f"{base}/"))
+    width = max(len(name) for name, _ in lines)
+    for name, url in lines:
+        click.echo(f"{name.ljust(width)} {url}")
+    if build_kind(folder) == BUILD_KIND_TEST:
+        click.echo("This is a test build: the test toolbar is in the bottom-right corner.")
+    click.echo("Press Ctrl+C to stop.")
+    if open_browser:
+        import webbrowser
+        webbrowser.open(f"{base}{LMS_PATH}" if label else f"{base}/")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        click.echo("\nPreview stopped.")
+    finally:
+        server.server_close()
 
 
 if __name__ == "__main__":

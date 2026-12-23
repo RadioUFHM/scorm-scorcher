@@ -1,0 +1,436 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Mock LMS: {{TITLE}}</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { display: flex; flex-direction: column; font: 14px/1.4 Arial, Helvetica, sans-serif; color: #222; background: #eef1f5; }
+  header { background: #0d1b2a; color: #fff; padding: 8px 14px; display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; }
+  header h1 { font-size: 1rem; margin: 0; flex: 1 1 auto; }
+  header .tag { background: #ffb300; color: #000; border-radius: 4px; padding: 2px 8px; font-weight: bold; font-size: 12px; }
+  button { padding: 6px 12px; border: none; border-radius: 5px; background: #fff; color: #0d1b2a; font-weight: bold; cursor: pointer; }
+  button:focus-visible, input:focus-visible { outline: 3px solid #ffb300; outline-offset: 2px; }
+  #summary { background: #fff; border-bottom: 1px solid #ccd; padding: 6px 14px; display: flex; flex-wrap: wrap; gap: 4px 18px; font-size: 13px; }
+  #summary b { color: #0d1b2a; }
+  #summary .bad { color: #b71c1c; font-weight: bold; }
+  #split { flex: 1; display: flex; min-height: 0; }
+  #course { flex: 2; border: 0; background: #fff; min-width: 0; }
+  #log-panel { flex: 1; display: flex; flex-direction: column; min-width: 300px; border-left: 1px solid #ccd; background: #fff; }
+  #log-tools { padding: 6px 10px; border-bottom: 1px solid #eee; display: flex; gap: 12px; align-items: center; font-size: 13px; }
+  #log { flex: 1; overflow: auto; margin: 0; padding: 0; list-style: none; font: 12px/1.35 Menlo, Consolas, monospace; }
+  #log li { padding: 3px 10px; border-bottom: 1px solid #f2f2f2; word-break: break-all; }
+  #log li.problem { background: #ffebee; color: #8e0000; }
+  #log li.warn { background: #fff8e1; color: #6d4c00; }
+  #log li.note { background: #e3f2fd; color: #0d3c61; font-weight: bold; }
+  #log li.ignored { color: #999; }
+  #log .why { display: block; font-family: Arial, sans-serif; font-weight: bold; }
+  #log-panel.only-problems li:not(.problem):not(.warn):not(.note) { display: none; }
+  @media (max-width: 900px) { #split { flex-direction: column; } #log-panel { min-width: 0; border-left: 0; border-top: 1px solid #ccd; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Mock LMS: {{TITLE}}</h1>
+  <span class="tag" id="version-tag"></span>
+  <button type="button" id="relaunch">Relaunch</button>
+  <button type="button" id="clear">Clear data</button>
+  <button type="button" id="download">Download CMI JSON</button>
+</header>
+<div id="summary" aria-live="polite"></div>
+<div id="split">
+  <iframe id="course" title="Course" src="/index.html"></iframe>
+  <section id="log-panel" aria-label="SCORM call log">
+    <div id="log-tools">
+      <label><input type="checkbox" id="only-problems" /> Problems only</label>
+      <span id="problem-count"></span>
+    </div>
+    <ol id="log"></ol>
+  </section>
+</div>
+<script>
+(function () {
+  var VERSION = {{VERSION_JSON}};          // "1.2" or "2004"
+  var STORE_KEY = {{STORE_KEY_JSON}};
+  var is2004 = VERSION === "2004";
+  document.getElementById("version-tag").textContent = "SCORM " + VERSION;
+
+  /* ── Data model store (survives reloads in localStorage) ─────── */
+  var cmi = {};
+  try { cmi = JSON.parse(localStorage.getItem(STORE_KEY) || "{}") || {}; } catch (e) { cmi = {}; }
+  function persist() { try { localStorage.setItem(STORE_KEY, JSON.stringify(cmi)); } catch (e) {} }
+
+  var initialized = false, terminated = false, discard = false;
+  var lastError = 0, lastDiag = "", sessions = 0, problems = 0;
+  var log = [];
+
+  var ERR = is2004 ? {
+    general: 101, alreadyInit: 103, afterTerm: 104, notInitGet: 122, notInitSet: 132,
+    undefinedEl: 401, readOnly: 404, writeOnly: 405, typeMismatch: 406, range: 407, dependency: 408,
+    outOfOrder: 351
+  } : {
+    general: 101, alreadyInit: 101, afterTerm: 101, notInitGet: 301, notInitSet: 301,
+    undefinedEl: 401, readOnly: 403, writeOnly: 404, typeMismatch: 405, range: 405, dependency: 201,
+    outOfOrder: 201
+  };
+  var ERR_TEXT = {
+    0: "No error", 101: "General exception", 103: "Already initialized", 104: "Content instance terminated",
+    122: "Retrieve data before initialization", 132: "Store data before initialization",
+    201: "Invalid argument", 301: "Not initialized", 351: "General set failure",
+    401: is2004 ? "Undefined data model element" : "Not implemented",
+    403: "Element is read only", 404: is2004 ? "Element is read only" : "Element is write only",
+    405: is2004 ? "Element is write only" : "Incorrect data type",
+    406: "Data model element type mismatch", 407: "Value out of range", 408: "Data model dependency not established"
+  };
+
+  /* ── Known elements for this version ─────────────────────────── */
+  var N = "\\d+";
+  var KNOWN = is2004 ? [
+    "cmi\\._version", "cmi\\.completion_status", "cmi\\.success_status", "cmi\\.completion_threshold",
+    "cmi\\.credit", "cmi\\.entry", "cmi\\.exit", "cmi\\.launch_data", "cmi\\.learner_id", "cmi\\.learner_name",
+    "cmi\\.location", "cmi\\.max_time_allowed", "cmi\\.mode", "cmi\\.progress_measure",
+    "cmi\\.scaled_passing_score", "cmi\\.session_time", "cmi\\.suspend_data", "cmi\\.time_limit_action",
+    "cmi\\.total_time", "cmi\\.score\\.(raw|min|max|scaled|_children)",
+    "cmi\\.interactions\\.(_count|_children)",
+    "cmi\\.interactions\\." + N + "\\.(id|type|timestamp|weighting|learner_response|result|latency|description)",
+    "cmi\\.interactions\\." + N + "\\.(correct_responses|objectives)\\._count",
+    "cmi\\.interactions\\." + N + "\\.correct_responses\\." + N + "\\.pattern",
+    "cmi\\.interactions\\." + N + "\\.objectives\\." + N + "\\.id",
+    "cmi\\.objectives\\..+", "cmi\\.comments_from_(learner|lms)\\..+", "cmi\\.learner_preference\\..+",
+    "adl\\.nav\\..+"
+  ] : [
+    "cmi\\._version", "cmi\\.core\\._children", "cmi\\.core\\.(student_id|student_name|lesson_location|credit|lesson_status|entry|total_time|lesson_mode|exit|session_time)",
+    "cmi\\.core\\.score\\.(raw|min|max|_children)", "cmi\\.suspend_data", "cmi\\.launch_data", "cmi\\.comments",
+    "cmi\\.comments_from_lms", "cmi\\.interactions\\.(_count|_children)",
+    "cmi\\.interactions\\." + N + "\\.(id|time|type|weighting|student_response|result|latency)",
+    "cmi\\.interactions\\." + N + "\\.(correct_responses|objectives)\\._count",
+    "cmi\\.interactions\\." + N + "\\.correct_responses\\." + N + "\\.pattern",
+    "cmi\\.interactions\\." + N + "\\.objectives\\." + N + "\\.id",
+    "cmi\\.objectives\\..+", "cmi\\.student_data\\..+", "cmi\\.student_preference\\..+"
+  ];
+  var KNOWN_RE = new RegExp("^(" + KNOWN.join("|") + ")$");
+
+  var READ_ONLY = is2004
+    ? /^cmi\.(_version|completion_threshold|credit|entry|launch_data|learner_id|learner_name|max_time_allowed|mode|scaled_passing_score|time_limit_action|total_time|interactions\._count|interactions\._children|score\._children|interactions\.\d+\.(correct_responses|objectives)\._count)$/
+    : /^cmi\.(_version|core\._children|core\.(student_id|student_name|credit|entry|total_time|lesson_mode)|core\.score\._children|launch_data|comments_from_lms|interactions\._count|interactions\._children|interactions\.\d+\.(correct_responses|objectives)\._count)$/;
+  var WRITE_ONLY = is2004
+    ? /^cmi\.(exit|session_time)$/
+    : /^cmi\.(core\.(exit|session_time)|interactions\.\d+\..+)$/;
+
+  function interactionCount() {
+    var n = 0;
+    while (("cmi.interactions." + n + ".id") in cmi) n++;
+    return n;
+  }
+
+  function defaults(key) {
+    var d = is2004 ? {
+      "cmi._version": "1.0", "cmi.completion_status": "unknown", "cmi.success_status": "unknown",
+      "cmi.credit": "credit", "cmi.mode": "normal", "cmi.learner_id": "test-learner",
+      "cmi.learner_name": "Learner, Test", "cmi.total_time": "PT0H0M0S"
+    } : {
+      "cmi._version": "3.4", "cmi.core.lesson_status": "not attempted", "cmi.core.credit": "credit",
+      "cmi.core.lesson_mode": "normal", "cmi.core.student_id": "test-learner",
+      "cmi.core.student_name": "Learner, Test", "cmi.core.total_time": "0000:00:00"
+    };
+    return d[key];
+  }
+
+  /* ── Value checks (loose, aimed at mistakes this course could make) ─ */
+  var SHORT_ID = /^[^\s\[\]]{1,250}$/;   // 2004 short_identifier_type (no spaces)
+  function choice2004(v) { return v === "" || v.split("[,]").every(function (t) { return SHORT_ID.test(t); }); }
+  function matching2004(v) {
+    return v.split("[,]").every(function (p) {
+      var ab = p.split("[.]");
+      return ab.length === 2 && SHORT_ID.test(ab[0]) && SHORT_ID.test(ab[1]);
+    });
+  }
+  var FORMATS = is2004 ? {
+    "choice": { ok: choice2004, hint: 'identifiers without spaces joined by "[,]", e.g. "a" or "a[,]c"' },
+    "true-false": { ok: function (v) { return v === "true" || v === "false"; }, hint: '"true" or "false"' },
+    "matching": { ok: matching2004, hint: 'pairs like "1[.]a[,]2[.]b"' }
+  } : {
+    "choice": { ok: function (v) { return /^\{?[0-9a-z](,[0-9a-z])*\}?$/.test(v); }, hint: 'single letters/digits joined by ",", e.g. "a" or "a,c"' },
+    "true-false": { ok: function (v) { return /^[01tf]$/.test(v); }, hint: '"t", "f", "0" or "1"' },
+    "matching": { ok: function (v) { return /^\{?[0-9a-z]\.[0-9a-z](,[0-9a-z]\.[0-9a-z])*\}?$/.test(v); }, hint: 'pairs like "1.a,2.b"' }
+  };
+  var VOCAB = is2004 ? {
+    "cmi.completion_status": ["completed", "incomplete", "not attempted", "unknown"],
+    "cmi.success_status": ["passed", "failed", "unknown"],
+    "cmi.exit": ["time-out", "suspend", "logout", "normal", ""]
+  } : {
+    "cmi.core.lesson_status": ["passed", "completed", "failed", "incomplete", "browsed", "not attempted"],
+    "cmi.core.exit": ["time-out", "suspend", "logout", ""]
+  };
+  var TYPES = ["true-false", "choice", "fill-in", "matching", "performance", "sequencing", "likert", "numeric"]
+    .concat(is2004 ? ["long-fill-in", "other"] : []);
+  var RESULTS = is2004 ? ["correct", "incorrect", "unanticipated", "neutral"] : ["correct", "wrong", "unanticipated", "neutral"];
+  function isNum(v) { return /^-?\d+(\.\d+)?$/.test(v); }
+
+  /* Returns null if fine, or { code, why, warn } */
+  function check(key, value) {
+    if (!KNOWN_RE.test(key)) {
+      return { code: ERR.undefinedEl, why: "Not a SCORM " + VERSION + " element" +
+        (/^cmi\.core\./.test(key) ? " (this is a SCORM 1.2 name)" :
+         /^cmi\.(learner_|completion_status|success_status|exit$|score\.)/.test(key) ? " (this is a SCORM 2004 name)" : "") };
+    }
+    if (READ_ONLY.test(key)) return { code: ERR.readOnly, why: "Read-only element" };
+    if (VOCAB[key] && VOCAB[key].indexOf(value) < 0) {
+      return { code: ERR.typeMismatch, why: "Must be one of: " + VOCAB[key].map(function (x) { return '"' + x + '"'; }).join(", ") };
+    }
+    if (key === "cmi.suspend_data") {
+      var limit = is2004 ? 64000 : 4096;
+      if (value.length > limit) return { code: ERR.typeMismatch, why: "suspend_data is " + value.length + " characters; SCORM " + VERSION + " allows " + limit };
+    }
+    if (/score\.raw$/.test(key) && (!isNum(value) || +value < 0 || +value > 100)) {
+      return { code: isNum(value) ? ERR.range : ERR.typeMismatch, why: "score.raw should be a number from 0 to 100", warn: isNum(value) };
+    }
+    if (/score\.scaled$/.test(key) && (!isNum(value) || +value < -1 || +value > 1)) {
+      return { code: ERR.range, why: "score.scaled must be a number from -1 to 1" };
+    }
+    var m = /^cmi\.interactions\.(\d+)\.(.+)$/.exec(key);
+    if (m) {
+      var idx = parseInt(m[1], 10), field = m[2], count = interactionCount();
+      var base = "cmi.interactions." + idx + ".";
+      if (idx > count) return { code: ERR.outOfOrder, why: "Interaction " + idx + " skips ahead: the next new index is " + count };
+      if (idx === count && field !== "id") return { code: ERR.dependency, why: "Set " + base + "id first (it creates the interaction)" };
+      if (field === "id" && (/\s/.test(value) || !value || value.length > (is2004 ? 4000 : 255))) {
+        return { code: ERR.typeMismatch, why: "Interaction id must be non-empty with no spaces" };
+      }
+      if (field === "type" && TYPES.indexOf(value) < 0) return { code: ERR.typeMismatch, why: "Unknown interaction type for SCORM " + VERSION };
+      if (field === "result" && RESULTS.indexOf(value) < 0 && !isNum(value)) {
+        return { code: ERR.typeMismatch, why: "result must be one of: " + RESULTS.join(", ") };
+      }
+      if (field === "description" && value.length > 250) return { code: ERR.typeMismatch, why: "description is over 250 characters", warn: true };
+      if (field === "weighting" && !isNum(value)) return { code: ERR.typeMismatch, why: "weighting must be a number" };
+      if (/^(learner_response|student_response|correct_responses\.\d+\.pattern)$/.test(field)) {
+        var type = cmi[base + "type"];
+        if (!type) return { code: ERR.dependency, why: "Set " + base + "type before responses", warn: !is2004 };
+        var fmt = FORMATS[type];
+        if (fmt && !fmt.ok(value)) return { code: ERR.typeMismatch, why: "Bad " + type + " format for SCORM " + VERSION + ": expected " + fmt.hint };
+      }
+    }
+    return null;
+  }
+
+  /* ── Log ──────────────────────────────────────────────────────── */
+  var logEl = document.getElementById("log");
+  function addLog(entry) {
+    log.push(entry);
+    if (entry.cls === "problem") problems++;
+    var li = document.createElement("li");
+    if (entry.cls) li.className = entry.cls;
+    li.textContent = entry.text;
+    if (entry.why) {
+      var why = document.createElement("span");
+      why.className = "why";
+      why.textContent = (entry.cls === "warn" ? "Warning: " : "Problem: ") + entry.why;
+      li.appendChild(why);
+    }
+    logEl.appendChild(li);
+    while (logEl.children.length > 2000) logEl.removeChild(logEl.firstChild);
+    logEl.scrollTop = logEl.scrollHeight;
+    document.getElementById("problem-count").textContent = problems ? problems + " problem(s)" : "No problems";
+    updateSummary();
+  }
+  function short(v) { v = String(v); return v.length > 160 ? v.slice(0, 160) + "… (" + v.length + " chars)" : v; }
+  function call(name, key, value, ret, why, cls) {
+    var text = name + "(" + (key !== undefined ? JSON.stringify(key) : "") +
+      (value !== undefined ? ", " + JSON.stringify(short(value)) : "") + ") → " + JSON.stringify(short(ret)) +
+      (lastError ? "  [error " + lastError + "]" : "");
+    addLog({ name: name, key: key, value: value, ret: ret, error: lastError, why: why || "", cls: cls || "", text: text });
+  }
+  function note(text) { addLog({ name: "note", text: text, cls: "note" }); }
+
+  function updateSummary() {
+    var s = document.getElementById("summary");
+    var sd = cmi["cmi.suspend_data"] || "";
+    var parts = is2004 ? [
+      ["Completion", cmi["cmi.completion_status"] || "unknown"],
+      ["Success", cmi["cmi.success_status"] || "unknown"],
+      ["Score", cmi["cmi.score.raw"] || "—"],
+      ["Exit", cmi["cmi.exit"] === undefined ? "—" : (cmi["cmi.exit"] || '""')]
+    ] : [
+      ["Status", cmi["cmi.core.lesson_status"] || "not attempted"],
+      ["Score", cmi["cmi.core.score.raw"] || "—"],
+      ["Exit", cmi["cmi.core.exit"] === undefined ? "—" : (cmi["cmi.core.exit"] || '""')]
+    ];
+    parts.push(["Interactions", String(interactionCount())]);
+    parts.push(["Saved progress", sd.length + (is2004 ? "" : " / 4096") + " chars"]);
+    parts.push(["Session", String(sessions)]);
+    s.textContent = "";
+    parts.forEach(function (p) {
+      var span = document.createElement("span");
+      var b = document.createElement("b");
+      b.textContent = p[0] + ": ";
+      span.appendChild(b);
+      span.appendChild(document.createTextNode(p[1]));
+      if (p[0] === "Saved progress" && !is2004 && sd.length > 4096) span.className = "bad";
+      s.appendChild(span);
+    });
+  }
+
+  /* ── API implementation ───────────────────────────────────────── */
+  function initialize(name) {
+    lastError = 0; lastDiag = "";
+    if (initialized && !terminated) {
+      lastError = ERR.alreadyInit;
+      call(name, undefined, undefined, "false", "Initialize called twice in one session", "problem");
+      return "false";
+    }
+    var exitKey = is2004 ? "cmi.exit" : "cmi.core.exit";
+    var resumed = cmi[exitKey] === "suspend";
+    initialized = true; terminated = false; discard = false; sessions++;
+    cmi[is2004 ? "cmi.entry" : "cmi.core.entry"] = resumed ? "resume" : (sessions > 1 || cmi["cmi.suspend_data"] ? "" : "ab-initio");
+    delete cmi[exitKey];
+    persist();
+    note("Session " + sessions + " started (entry: " + (cmi[is2004 ? "cmi.entry" : "cmi.core.entry"] || '""') + ")");
+    call(name, undefined, undefined, "true");
+    return "true";
+  }
+
+  function getValue(name, key) {
+    lastError = 0; lastDiag = "";
+    key = String(key);
+    if (!initialized || terminated) {
+      lastError = terminated ? ERR.afterTerm : ERR.notInitGet;
+      call(name, key, undefined, "", "GetValue outside a session", "problem");
+      return "";
+    }
+    if (!KNOWN_RE.test(key)) {
+      lastError = ERR.undefinedEl;
+      call(name, key, undefined, "", "Not a SCORM " + VERSION + " element", "problem");
+      return "";
+    }
+    if (WRITE_ONLY.test(key)) {
+      lastError = ERR.writeOnly;
+      call(name, key, undefined, "", "Write-only element", "warn");
+      return "";
+    }
+    var v;
+    if (key === "cmi.interactions._count") v = String(interactionCount());
+    else if (key in cmi) v = cmi[key];
+    else v = defaults(key) || "";
+    call(name, key, undefined, v);
+    return v;
+  }
+
+  function setValue(name, key, value) {
+    lastError = 0; lastDiag = "";
+    key = String(key); value = String(value);
+    if (!initialized || terminated) {
+      lastError = terminated ? ERR.afterTerm : ERR.notInitSet;
+      call(name, key, value, "false", "SetValue outside a session", "problem");
+      return "false";
+    }
+    if (discard) { call(name, key, value, "true", "", "ignored"); return "true"; }
+    var bad = check(key, value);
+    if (bad && !bad.warn) {
+      lastError = bad.code; lastDiag = bad.why;
+      call(name, key, value, "false", bad.why, "problem");
+      return "false";
+    }
+    cmi[key] = value;
+    persist();
+    call(name, key, value, "true", bad ? bad.why : "", bad ? "warn" : "");
+    return "true";
+  }
+
+  function commit(name) {
+    lastError = 0;
+    if (!initialized || terminated) {
+      lastError = terminated ? ERR.afterTerm : ERR.general;
+      call(name, undefined, undefined, "false", "Commit outside a session", "problem");
+      return "false";
+    }
+    if (!discard) persist();
+    call(name, undefined, undefined, "true", "", discard ? "ignored" : "");
+    return "true";
+  }
+
+  function terminate(name) {
+    lastError = 0;
+    if (!initialized || terminated) {
+      lastError = terminated ? ERR.afterTerm : ERR.general;
+      call(name, undefined, undefined, "false", "Terminate outside a session", "problem");
+      return "false";
+    }
+    terminated = true;
+    if (!discard) persist();
+    call(name, undefined, undefined, "true", "", discard ? "ignored" : "");
+    return "true";
+  }
+
+  var api = is2004 ? {
+    Initialize: function () { return initialize("Initialize"); },
+    Terminate: function () { return terminate("Terminate"); },
+    GetValue: function (k) { return getValue("GetValue", k); },
+    SetValue: function (k, v) { return setValue("SetValue", k, v); },
+    Commit: function () { return commit("Commit"); },
+    GetLastError: function () { return String(lastError); },
+    GetErrorString: function (c) { return ERR_TEXT[c] || ""; },
+    GetDiagnostic: function () { return lastDiag; }
+  } : {
+    LMSInitialize: function () { return initialize("LMSInitialize"); },
+    LMSFinish: function () { return terminate("LMSFinish"); },
+    LMSGetValue: function (k) { return getValue("LMSGetValue", k); },
+    LMSSetValue: function (k, v) { return setValue("LMSSetValue", k, v); },
+    LMSCommit: function () { return commit("LMSCommit"); },
+    LMSGetLastError: function () { return String(lastError); },
+    LMSGetErrorString: function (c) { return ERR_TEXT[c] || ""; },
+    LMSGetDiagnostic: function () { return lastDiag; }
+  };
+  if (is2004) window.API_1484_11 = api; else window.API = api;
+
+  /* ── Controls ─────────────────────────────────────────────────── */
+  var frame = document.getElementById("course");
+  function reloadCourse() { frame.contentWindow.location.reload(); }
+
+  function relaunch() {
+    note("Relaunch: closing the course and opening it again");
+    reloadCourse();
+  }
+
+  function clearData() {
+    discard = true;           // ignore what the closing course saves
+    cmi = {};
+    try { localStorage.removeItem(STORE_KEY); } catch (e) {}
+    sessions = 0;
+    note("Data cleared: the course restarts as a first-time learner");
+    reloadCourse();
+  }
+
+  function download() {
+    var blob = new Blob([JSON.stringify({ version: VERSION, cmi: cmi, log: log.map(function (e) { return e.text + (e.why ? "  // " + e.why : ""); }) }, null, 2)],
+      { type: "application/json" });
+    var a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "cmi-scorm" + VERSION.replace(".", "") + ".json";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }
+
+  document.getElementById("relaunch").addEventListener("click", relaunch);
+  document.getElementById("clear").addEventListener("click", clearData);
+  document.getElementById("download").addEventListener("click", download);
+  document.getElementById("only-problems").addEventListener("change", function (e) {
+    document.getElementById("log-panel").classList.toggle("only-problems", e.target.checked);
+  });
+
+  /* For the course's test toolbar and the automated browser tests. */
+  window.__ssMockLMS = {
+    version: VERSION,
+    clear: clearData,
+    relaunch: relaunch,
+    cmi: function () { return JSON.parse(JSON.stringify(cmi)); },
+    log: function () { return log.slice(); },
+    problems: function () { return log.filter(function (e) { return e.cls === "problem"; }); }
+  };
+  updateSummary();
+})();
+</script>
+</body>
+</html>

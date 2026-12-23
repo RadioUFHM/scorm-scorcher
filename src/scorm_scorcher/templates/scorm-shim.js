@@ -122,18 +122,53 @@ var ScormShim = (function () {
     }
   }
 
-  function recordInteraction(idx, id, response, correctPattern, correct) {
-    var b = 'cmi.interactions.' + idx + '.';
-    set(b + 'id', b + 'id', id);
-    set(b + 'type', b + 'type', 'choice');
-    if (version === '2004') {
-      set('', b + 'learner_response', String(response));
-      set('', b + 'result', correct ? 'correct' : 'incorrect');
-    } else {
-      set(b + 'student_response', '', String(response));
-      set(b + 'result', '', correct ? 'correct' : 'wrong');
+  /* Number of interactions the LMS already holds (0 if it can't say). */
+  function interactionCount() {
+    var n = parseInt(get('cmi.interactions._count', 'cmi.interactions._count'), 10);
+    return n > 0 ? n : 0;
+  }
+
+  /* Answer codes for the LMS. Choice answers are letters a, b, c… (the
+     option's position as authored), which both SCORM versions accept;
+     the answer text itself is not a valid response value.
+       choice:     index or list of indexes -> 1.2 "a,c"   2004 "a[,]c"
+       true-false: true/false              -> 1.2 "t"     2004 "true" */
+  function letter(i) { return String.fromCharCode(97 + i); }
+
+  function responseCode(type, value) {
+    if (type === 'true-false') {
+      if (version === '2004') return value ? 'true' : 'false';
+      return value ? 't' : 'f';
     }
-    set(b + 'correct_responses.0.pattern', b + 'correct_responses.0.pattern', String(correctPattern));
+    var list = [].concat(value).map(letter);
+    return list.join(version === '2004' ? '[,]' : ',');
+  }
+
+  /* Record one answer as a new interaction at index idx.
+     it: { id, type: 'choice'|'true-false', response, correct (the correct
+     response, same shape as response; null if unknown), result: bool,
+     description (2004 only, e.g. the question text) }.
+     id and type are set first: some LMSs reject the other fields until
+     they exist. */
+  function recordInteraction(idx, it) {
+    var b = 'cmi.interactions.' + idx + '.';
+    set(b + 'id', b + 'id', it.id);
+    set(b + 'type', b + 'type', it.type);
+    if (version === '2004' && it.description) {
+      set('', b + 'description', String(it.description).slice(0, 250));
+    }
+    if (it.correct !== null && it.correct !== undefined) {
+      var pattern = responseCode(it.type, it.correct);
+      set(b + 'correct_responses.0.pattern', b + 'correct_responses.0.pattern', pattern);
+    }
+    var response = responseCode(it.type, it.response);
+    if (version === '2004') {
+      set('', b + 'learner_response', response);
+      set('', b + 'result', it.result ? 'correct' : 'incorrect');
+    } else {
+      set(b + 'student_response', '', response);
+      set(b + 'result', '', it.result ? 'correct' : 'wrong');
+    }
     set(b + 'weighting', b + 'weighting', '1');
   }
 
@@ -174,6 +209,7 @@ var ScormShim = (function () {
     setIncomplete: setIncomplete,
     setCompleted: setCompleted,
     setResult: setResult,
+    interactionCount: interactionCount,
     recordInteraction: recordInteraction,
     setExit: setExit,
     onExit: onExit
